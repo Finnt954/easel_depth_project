@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Results</h1>
+<p>Brighter means closer to the camera, so it is carved higher.</p>
+<div class="grid">
+  {% for r in results %}
+  <section class="card">
+    <h2>{{ r.name }}</h2>
+    {% if r.error %}
+    <p class="error">{{ r.error }}</p>
+    {% else %}
+    <p>{{ "%.2f"|format(r.seconds) }} seconds</p>
+    <h3>Depth map</h3>
+    <img src="{{ url_for('static', filename=r.depth_map) }}" alt="{{ r.name }} depth map">
+    <h3>Cleaned heightmap</h3>
+    <img src="{{ url_for('static', filename=r.heightmap) }}" alt="{{ r.name }} heightmap">
+    {% endif %}
+  </section>
+  {% endfor %}
+</div>
+<p><a href="{{ url_for('index') }}">Test another image</a></p>
+{% endblock %}

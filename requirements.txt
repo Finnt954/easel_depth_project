@@ -1,0 +1,8 @@
+flask
+matplotlib
+numpy
+pillow
+scipy
+torch
+torchvision
+transformers

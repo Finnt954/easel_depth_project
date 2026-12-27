@@ -1,0 +1,8 @@
+body { font-family: system-ui, sans-serif; background: #1a1a2e; color: #eee; text-align: center; padding: 32px 16px; }
+form, .card { background: #16213e; border-radius: 12px; padding: 24px; }
+form { display: inline-grid; gap: 16px; }
+button { background: #c23152; color: #fff; border: 0; border-radius: 6px; padding: 12px 20px; font: inherit; font-weight: bold; cursor: pointer; }
+.grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; }
+.card { width: 280px; }
+.card img { width: 100%; border-radius: 8px; }
+.error, a { color: #ff8fa3; }

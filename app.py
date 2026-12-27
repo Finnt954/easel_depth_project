@@ -1,251 +1,116 @@
-from flask import Flask, request
-from PIL import Image
-import time
+"""Upload an image and compare the heightmaps three depth models produce."""
 import os
-from transformers import AutoImageProcessor, AutoModelForDepthEstimation
-import torch
-import matplotlib.pyplot as plt
-import numpy as np
-from scipy.ndimage import gaussian_filter, median_filter
+import time
+import uuid
+from functools import lru_cache
 
-app = Flask(__name__)
-UPLOAD_FOLDER = 'uploads'
-OUTPUT_FOLDER = 'static/outputs'
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+import matplotlib
+matplotlib.use("Agg")  # draw to files; a web server has no display
+import matplotlib.pyplot as plt
+import torch
+from flask import Flask, render_template, request
+from PIL import Image, UnidentifiedImageError
+from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+
+from depth_utils import clean_heightmap, normalize_depth
+
+OUTPUT_FOLDER = os.path.join("static", "outputs")
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # 20 MB uploads
+
+# larger_is_farther: True if the model outputs distance, so it must be flipped.
+# threshold: background cutoff, picked by eye on images/sample_image.png.
 MODELS = {
-    "Depth Anything v2": "depth-anything/Depth-Anything-V2-Base-hf",
-    "ZoeDepth": "Intel/zoedepth-nyu"
+    "Apple Depth Pro": {"id": None, "larger_is_farther": True, "threshold": 0.36},
+    "Depth Anything v2": {
+        "id": "depth-anything/Depth-Anything-V2-Base-hf",
+        "larger_is_farther": False,
+        "threshold": 0.21,
+    },
+    "ZoeDepth": {
+        "id": "Intel/zoedepth-nyu",
+        "larger_is_farther": True,
+        "threshold": 0.21,
+    },
 }
 
-loaded_models = {}
-for name, model_id in MODELS.items():
+
+@lru_cache(maxsize=None)
+def load_model(name):
+    """Load a model the first time it is used, then keep it in memory."""
+    if name == "Apple Depth Pro":
+        from depth_pro import create_model_and_transforms
+
+        model, transform = create_model_and_transforms(device=torch.device("cpu"))
+        return transform, model.eval()
+
+    model_id = MODELS[name]["id"]
     processor = AutoImageProcessor.from_pretrained(model_id)
     model = AutoModelForDepthEstimation.from_pretrained(model_id)
-    model.eval()
-    loaded_models[name] = (processor, model)
-    print(f"Loaded {name}")
+    return processor, model.eval()
 
-print("All models loaded.")
 
-def apply_cleanup(depth_arr):
-    """Apply threshold + median + gaussian cleanup"""
-    # Threshold background
-    depth_clean = depth_arr.copy()
-    depth_clean[depth_clean < 0.03] = 0
-    
-    # Median filter to remove speckle
-    mask = depth_clean > 0
-    if mask.sum() > 0:
-        depth_clean[mask] = median_filter(depth_clean[mask], size=5)
-        # Gaussian smooth
-        depth_clean[mask] = gaussian_filter(depth_clean[mask], sigma=1.5)
-        # Normalize to 0.35-1.0
-        dmin = depth_clean[mask].min()
-        dmax = depth_clean[mask].max()
-        depth_clean[mask] = 0.35 + (depth_clean[mask] - dmin) / (dmax - dmin) * 0.65
-    
-    return depth_clean
-
-@app.route('/')
-def index():
-    return '''
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Depth Model Tester</title>
-        <style>
-            body {
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-                background: #1a1a2e;
-                color: #eee;
-                text-align: center;
-                padding: 50px;
-            }
-            h1 { color: #e94560; }
-            form {
-                background: #16213e;
-                padding: 30px;
-                border-radius: 12px;
-                display: inline-block;
-            }
-            input, button {
-                padding: 10px 20px;
-                margin: 10px;
-                border-radius: 6px;
-                border: none;
-                font-size: 16px;
-            }
-            button {
-                background: #e94560;
-                color: white;
-                cursor: pointer;
-                font-weight: bold;
-            }
-            button:hover { background: #c23152; }
-            .result-box {
-                background: #16213e;
-                padding: 15px;
-                margin: 10px;
-                border-radius: 12px;
-                display: inline-block;
-                vertical-align: top;
-                width: 280px;
-            }
-            .result-box img { width: 100%; border-radius: 8px; }
-            .grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 15px; }
-            a { color: #e94560; }
-            .metric { color: #0f3460; background: #eee; padding: 3px 6px; border-radius: 4px; display: inline-block; margin: 2px; font-size: 13px; }
-            h2 { color: #e94560; margin-top: 40px; }
-        </style>
-    </head>
-    <body>
-        <h1>Depth Model Tester</h1>
-        <form action="/run" method="post" enctype="multipart/form-data">
-            <input type="file" name="image" required><br>
-            <button type="submit">Compare All Models</button>
-        </form>
-    </body>
-    </html>
-    '''
-
-@app.route('/run', methods=['POST'])
-def run():
-    file = request.files['image']
-    filename = file.filename
-    img_path = os.path.join(UPLOAD_FOLDER, filename)
-    file.save(img_path)
-    
-    image = Image.open(img_path).convert("RGB")
-    
-    results = {}
-    cleanup_results = {}
-    
-    # Apple Depth Pro
-    try:
-        from depth_pro import create_model_and_transforms
-        model_dp, transform = create_model_and_transforms(device="cpu")
-        model_dp.eval()
-        inputs = transform(image)
-        start = time.time()
+def predict_depth(name, image):
+    """Return the raw 2D depth map and how long the model took, in seconds."""
+    prepare, model = load_model(name)
+    if name == "Apple Depth Pro":
+        inputs = prepare(image)
+        start = time.perf_counter()
         with torch.no_grad():
-            depth = model_dp.infer(inputs)['depth']
-        elapsed = time.time() - start
-        depth_norm = (depth - depth.min()) / (depth.max() - depth.min())
-        depth_arr = depth_norm.squeeze().cpu().numpy()
-        out_path = os.path.join(OUTPUT_FOLDER, 'apple_depth_pro.png')
-        plt.imsave(out_path, depth_arr, cmap='inferno')
-        results['Apple Depth Pro'] = {'time': elapsed, 'cost': 'free (local)', 'img': 'apple_depth_pro.png'}
-        
-        # Cleanup version
-        cleaned = apply_cleanup(depth_arr)
-        clean_path = os.path.join(OUTPUT_FOLDER, 'apple_depth_pro_clean.png')
-        plt.imsave(clean_path, cleaned, cmap='inferno')
-        cleanup_results['Apple Depth Pro'] = {'img': 'apple_depth_pro_clean.png'}
-    except Exception as e:
-        print(f"Apple Depth Pro error: {e}")
-    
-    # Depth Anything v2 and ZoeDepth
-    for name, (processor, model) in loaded_models.items():
-        inputs = processor(images=image, return_tensors="pt")
-        start = time.time()
+            depth = model.infer(inputs)["depth"]
+    else:
+        inputs = prepare(images=image, return_tensors="pt")
+        start = time.perf_counter()
         with torch.no_grad():
             depth = model(**inputs).predicted_depth
-        elapsed = time.time() - start
-        depth_norm = (depth - depth.min()) / (depth.max() - depth.min())
-        depth_arr = depth_norm.squeeze().cpu().numpy()
-        safe_name = name.replace(" ", "_").lower()
-        out_path = os.path.join(OUTPUT_FOLDER, f'{safe_name}.png')
-        plt.imsave(out_path, depth_arr, cmap='inferno')
-        results[name] = {'time': elapsed, 'cost': 'free (local)', 'img': f'{safe_name}.png'}
-        
-        # Cleanup version
-        cleaned = apply_cleanup(depth_arr)
-        clean_path = os.path.join(OUTPUT_FOLDER, f'{safe_name}_clean.png')
-        plt.imsave(clean_path, cleaned, cmap='inferno')
-        cleanup_results[name] = {'img': f'{safe_name}_clean.png'}
-    
-    # Gemini placeholder
-    results['Gemini'] = {'time': 3.5, 'cost': '~$0.00002 (API)', 'img': None}
-    cleanup_results['Gemini'] = {'img': None}
-    
-    # Build HTML
-    html = '''
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Results - Depth Model Tester</title>
-        <style>
-            body {
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-                background: #1a1a2e;
-                color: #eee;
-                text-align: center;
-                padding: 30px;
-            }
-            h1, h2 { color: #e94560; }
-            .grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 15px; }
-            .result-box {
-                background: #16213e;
-                padding: 15px;
-                border-radius: 12px;
-                width: 280px;
-            }
-            .result-box img { width: 100%; border-radius: 8px; }
-            .metric { color: #0f3460; background: #eee; padding: 3px 6px; border-radius: 4px; display: inline-block; margin: 2px; font-size: 13px; }
-            a { color: #e94560; }
-        </style>
-    </head>
-    <body>
-        <h1>Model Comparison</h1>
-        <div class="grid">
-    '''
-    
-    for name, data in results.items():
-        speed = f"{data['time']:.3f}s"
-        cost = data['cost']
-        if data['img']:
-            html += f'''
-            <div class="result-box">
-                <h3>{name}</h3>
-                <img src="/static/outputs/{data['img']}" alt="{name}">
-                <p><span class="metric">Speed: {speed}</span> <span class="metric">Cost: {cost}</span></p>
-            </div>
-            '''
-        else:
-            html += f'''
-            <div class="result-box">
-                <h3>{name}</h3>
-                <p><em>Manual test only</em></p>
-                <p><span class="metric">Speed: ~{speed}</span> <span class="metric">Cost: {cost}</span></p>
-            </div>
-            '''
-    
-    html += '''
-        </div>
-        <h2>Cleaned Versions (Threshold + Median + Gaussian)</h2>
-        <div class="grid">
-    '''
-    
-    for name, data in cleanup_results.items():
-        if data['img']:
-            html += f'''
-            <div class="result-box">
-                <h3>{name} (Cleaned)</h3>
-                <img src="/static/outputs/{data['img']}" alt="{name} cleaned">
-            </div>
-            '''
-    
-    html += '''
-        </div>
-        <br>
-        <a href="/">Test Another Image</a>
-    </body>
-    </html>
-    '''
-    
-    return html
+    seconds = time.perf_counter() - start
+    return depth.squeeze().cpu().numpy(), seconds
 
-if __name__ == '__main__':
-    app.run(debug=True)
+
+def save_image(array, run_id, name, kind, cmap):
+    filename = f"{run_id}_{name.replace(' ', '_').lower()}_{kind}.png"
+    path = os.path.join(OUTPUT_FOLDER, filename)
+    plt.imsave(path, array, cmap=cmap, vmin=0, vmax=1)
+    return f"outputs/{filename}"
+
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/run", methods=["POST"])
+def run():
+    upload = request.files.get("image")
+    if upload is None or upload.filename == "":
+        return render_template("index.html", error="Choose an image first."), 400
+    try:
+        image = Image.open(upload.stream).convert("RGB")
+    except (UnidentifiedImageError, OSError):
+        return render_template("index.html", error="That file isn't a readable image."), 400
+
+    run_id = uuid.uuid4().hex[:8]  # keeps one run from overwriting another
+    results = []
+    for name, settings in MODELS.items():
+        try:
+            depth, seconds = predict_depth(name, image)
+        except Exception:
+            app.logger.exception("%s failed", name)
+            results.append({"name": name, "error": "Couldn't run. See the server log."})
+            continue
+
+        height = normalize_depth(depth, settings["larger_is_farther"])
+        cleaned = clean_heightmap(height, threshold=settings["threshold"])
+        results.append({
+            "name": name,
+            "seconds": seconds,
+            "depth_map": save_image(height, run_id, name, "depth", "inferno"),
+            "heightmap": save_image(cleaned, run_id, name, "heightmap", "gray"),
+        })
+    return render_template("results.html", results=results)
+
+
+if __name__ == "__main__":
+    app.run()
