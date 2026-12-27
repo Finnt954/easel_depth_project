@@ -2,9 +2,28 @@
 {% block content %}
 <h1>Depth Model Comparison</h1>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
-<form action="{{ url_for('run') }}" method="post" enctype="multipart/form-data">
+<form id="upload-form" action="{{ url_for('run') }}" method="post" enctype="multipart/form-data">
   <label for="image">Image to convert</label>
   <input type="file" id="image" name="image" accept="image/*" required>
+  <fieldset>
+    <legend>Models</legend>
+    {% for name in models %}
+    <label><input type="checkbox" name="models" value="{{ name }}" checked> {{ name }}</label>
+    {% endfor %}
+  </fieldset>
   <button type="submit">Compare models</button>
 </form>
+<p id="status" role="status"></p>
+<script>
+  document.getElementById("upload-form").addEventListener("submit", (event) => {
+    event.target.querySelector("button").disabled = true;
+    document.getElementById("status").textContent =
+      "Running the models. The first run downloads them, so it can take a long time.";
+  });
+  // Re-enable the button if the visitor comes back with the Back button.
+  window.addEventListener("pageshow", () => {
+    document.querySelector("#upload-form button").disabled = false;
+    document.getElementById("status").textContent = "";
+  });
+</script>
 {% endblock %}

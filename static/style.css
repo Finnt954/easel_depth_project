@@ -6,3 +6,5 @@ button { background: #c23152; color: #fff; border: 0; border-radius: 6px; paddin
 .card { width: 280px; }
 .card img { width: 100%; border-radius: 8px; }
 .error, a { color: #ff8fa3; }
+button:disabled { opacity: 0.6; cursor: wait; }
+fieldset { border: 1px solid #4a5a8a; border-radius: 6px; display: grid; gap: 8px; text-align: left; }

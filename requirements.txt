@@ -5,4 +5,4 @@ pillow
 scipy
 torch
 torchvision
-transformers
+transformers>=4.49
